@@ -183,3 +183,16 @@ func (t *rpcConn) SendRequest(req value.Map) {
 	case <-t.done:
 	}
 }
+
+// sendSoon queues req without waiting: at once when the queue has room, or from
+// a goroutine of its own when it is full, which ends when there is room or the
+// connection closes. A connection already closed drops it, or queues it where it
+// is never written.
+func (t *rpcConn) sendSoon(req value.Map) {
+	select {
+	case t.reqCh <- req:
+	case <-t.done:
+	default:
+		go t.SendRequest(req)
+	}
+}

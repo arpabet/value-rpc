@@ -199,8 +199,9 @@ func (t *rpcClient) Close() error {
 	if t.baseCancel != nil {
 		t.baseCancel() // cancel in-flight inbound-call handlers
 	}
-	// Mark the connection provider closed so getConn returns nil (unblocking a
-	// streamOut waiting on it) instead of parking on the cond forever (R7).
+	// Mark the connection provider closed so that no connection is made after
+	// it; a caller waiting for a dial ends with its context, which ConnectContext
+	// cancels when closed is closed (above).
 	t.conn.close()
 	// Fail every in-flight request this client initiated so a caller blocked on
 	// a unary call or draining a stream channel unblocks with ErrClientClosed
@@ -356,11 +357,7 @@ func (t *rpcClient) ConnectContext(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}()
-	token, err := t.handshakeToken()
-	if err != nil {
-		return err
-	}
-	return t.conn.connect(ctx, t.dialer, t.clientId, token, t.loadCredential(), t.sendingCap, t.getResponseHandler(), t.getErrorHandler())
+	return t.conn.connect(ctx, t.dialer, t.clientId, t.handshakeToken, t.loadCredential(), t.sendingCap, t.getResponseHandler(), t.getErrorHandler())
 }
 
 func (t *rpcClient) Reconnect() error {
@@ -421,8 +418,9 @@ func (t *rpcClient) Reconnect() error {
 
 	// Re-send idempotent unary requests on the new connection. The request stays
 	// continuously in flight (one RequestBegin/RequestEnd pair) and keeps its
-	// original deadline budget (the SingleResp timer keeps running). getConn can
-	// still be nil here when a Close raced the reconnect — fail the replays then.
+	// original deadline budget (the SingleResp timer keeps running). The
+	// connection can be nil again here when a Close raced the reconnect — fail
+	// the replays then.
 	for _, rc := range replay {
 		if c := t.conn.peekConn(); c != nil {
 			t.logger.Debug("replaying idempotent unary across reconnect",
@@ -554,7 +552,7 @@ func (t *rpcClient) processResponse(mt valuerpc.MessageType, resp value.Map, req
 // trySend queues msg on the current connection, best-effort: dropped when there
 // is no connection right now (mid-reconnect) or the client is closed. peekConn
 // never blocks, so callers on the response loop or a pump goroutine cannot
-// stall, and never panics on a closed client (getConn returns nil then).
+// stall, and never panics on a closed client (there is no connection then).
 func (t *rpcClient) trySend(msg value.Map) {
 	if c := t.conn.peekConn(); c != nil {
 		c.SendRequest(msg)
@@ -767,13 +765,21 @@ func (t *rpcClient) newRequestCtx(requestId int64, kind streamKind, req value.Ma
 	return requestCtx
 }
 
-func (t *rpcClient) ensureConnection(ctx context.Context) error {
-
-	if !t.conn.hasConn() {
-		return t.ConnectContext(ctx)
+// connection returns the connection a request is sent on: the one there is, or
+// one made for it now. A request never waits for a connection nobody is making:
+// it waits for a dial under way, a reconnect's included, no longer than ctx
+// allows, and when that dial fails it dials itself, as a request that finds no
+// connection does (the lazy re-establishment of ReconnectPolicy), and fails
+// with that dial's error.
+func (t *rpcClient) connection(ctx context.Context) (*rpcConn, error) {
+	for {
+		if c := t.conn.peekConn(); c != nil {
+			return c, nil
+		}
+		if err := t.ConnectContext(ctx); err != nil {
+			return nil, err
+		}
 	}
-
-	return nil
 }
 
 // sendRequest assigns the request id, seals the envelope from the entries
@@ -781,16 +787,9 @@ func (t *rpcClient) ensureConnection(ctx context.Context) error {
 // registers the request, and queues it on the connection.
 func (t *rpcClient) sendRequest(ctx context.Context, kind streamKind, entries []value.MapEntry, receiveCap int) (*rpcRequestCtx, error) {
 
-	err := t.ensureConnection(ctx)
+	conn, err := t.connection(ctx)
 	if err != nil {
 		return nil, err
-	}
-
-	// getConn blocks through a reconnect and returns nil only once the client is
-	// closed; surface that as an error instead of a nil dereference.
-	conn := t.conn.getConn()
-	if conn == nil {
-		return nil, ErrClientClosed
 	}
 
 	requestId := t.lastRequest.Add(1)
@@ -806,23 +805,21 @@ func (t *rpcClient) sendRequest(ctx context.Context, kind streamKind, entries []
 
 func (t *rpcClient) sendSystemRequest(requestId int64, mt valuerpc.MessageType) {
 
-	// System messages (cancel, credit) are fire-and-forget on the existing
-	// connection; the bounded default dial applies if a reconnect is needed.
-	if err := t.ensureConnection(context.Background()); err != nil {
+	// A system message (a cancel) is fire-and-forget on the connection there
+	// is: it is worth neither a dial nor a wait. The request it is about is
+	// retired here whatever the server hears, one in flight on a connection that
+	// was lost is failed or replayed by the reconnect, and a caller cancels on
+	// its own goroutine (SingleResp), whose call must end with its context. With
+	// no connection (a reconnect under way, a Close) the message is dropped.
+	c := t.conn.peekConn()
+	if c == nil {
 		return
 	}
 
-	req := value.SortedMap([]value.MapEntry{
+	c.sendSoon(value.SortedMap([]value.MapEntry{
 		value.ImmutableEntry(valuerpc.DefaultDialect.MessageTypeField, mt.Long()),
 		value.ImmutableEntry(valuerpc.DefaultDialect.RequestIdField, value.Long(requestId)),
-	}, false)
-
-	// getConn returns nil once the client is closed (see syncConn.getConn); a
-	// context-cancel racing Close (watchContext -> CancelRequest) lands here, so
-	// drop the fire-and-forget message instead of panicking.
-	if c := t.conn.getConn(); c != nil {
-		c.SendRequest(req)
-	}
+	}, false))
 }
 
 func (t *rpcClient) CancelRequest(requestId int64) {
@@ -1003,12 +1000,10 @@ func (t *rpcClient) streamOut(requestCtx *rpcRequestCtx, putCh <-chan value.Valu
 		val, ok := <-putCh
 		if !ok {
 			endReq := valuerpc.NewStreamEnd(value.Long(requestCtx.requestId), nil)
-			// getConn returns nil once the client is closed (R7); skip the send
-			// rather than block forever on a connection that will never return.
-			if c := t.conn.getConn(); c != nil {
+			if c := t.conn.peekConn(); c != nil {
 				c.SendRequest(endReq)
 			} else {
-				termErr = ErrClientClosed
+				termErr = t.streamLost(requestCtx)
 			}
 			break
 		}
@@ -1022,9 +1017,9 @@ func (t *rpcClient) streamOut(requestCtx *rpcRequestCtx, putCh <-chan value.Valu
 			break
 		}
 
-		c := t.conn.getConn()
-		if c == nil { // client closed mid-stream
-			termErr = ErrClientClosed
+		c := t.conn.peekConn()
+		if c == nil {
+			termErr = t.streamLost(requestCtx)
 			break
 		}
 		c.SendRequest(valuerpc.NewStreamValue(value.Long(requestCtx.requestId), val))
@@ -1040,6 +1035,17 @@ func (t *rpcClient) streamOut(requestCtx *rpcRequestCtx, putCh <-chan value.Valu
 		done <- termErr
 	}
 
+}
+
+// streamLost is how a stream ends that finds no connection to send on: a stream
+// lives on the connection it was opened on, which is gone, and a reconnect
+// fails it (only an idempotent unary call is sent again), so it waits for no
+// other (R7: nor for one that a closed client will never make).
+func (t *rpcClient) streamLost(requestCtx *rpcRequestCtx) error {
+	if t.shuttingDown.Load() {
+		return ErrClientClosed
+	}
+	return requestCtx.Error(ErrConnectionLost)
 }
 
 // constructRequest collects the request envelope's entries; sendRequest appends

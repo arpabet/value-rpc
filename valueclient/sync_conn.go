@@ -7,7 +7,6 @@ package valueclient
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 
 	"go.arpabet.com/value"
@@ -15,10 +14,9 @@ import (
 )
 
 type syncConn struct {
-	connecting sync.Mutex
-	active     *sync.Cond
-	conn       atomic.Value
-	closed     atomic.Bool // set by close(); makes getConn return nil instead of blocking forever
+	dialing chan struct{} // one slot: one caller at a time dials a connection
+	conn    atomic.Value
+	closed  atomic.Bool // set by close(); no connection is made after it
 }
 
 type connHolder struct {
@@ -27,16 +25,28 @@ type connHolder struct {
 
 func NewSyncConn() *syncConn {
 
-	t := &syncConn{}
-	t.active = sync.NewCond(&t.connecting)
+	t := &syncConn{dialing: make(chan struct{}, 1)}
 	t.conn.Store(connHolder{nil})
 	return t
 }
 
-func (t *syncConn) connect(ctx context.Context, dialer valuerpc.Dialer, clientId int64, resumeToken string, credential value.Value, sendingCap int64, respHandler responseHandler, errorHandler ErrorHandler) error {
+// connect makes the connection unless there is one. One caller dials at a time:
+// a caller that finds a dial under way, a reconnect's included, waits for it no
+// longer than ctx allows, and dials itself only when that dial did not connect,
+// so that a dial that fails leaves no caller waiting for a connection nobody is
+// making. The resumption token is taken for a dial only (token), so a caller
+// that finds the connection made uses no link of the chain.
+func (t *syncConn) connect(ctx context.Context, dialer valuerpc.Dialer, clientId int64, token func() (string, error), credential value.Value, sendingCap int64, respHandler responseHandler, errorHandler ErrorHandler) error {
 
-	t.connecting.Lock()
-	defer t.connecting.Unlock()
+	if err := ctx.Err(); err != nil {
+		return t.ended(err)
+	}
+	select {
+	case t.dialing <- struct{}{}:
+	case <-ctx.Done():
+		return t.ended(ctx.Err())
+	}
+	defer func() { <-t.dialing }()
 
 	if t.hasConn() {
 		return nil
@@ -47,6 +57,10 @@ func (t *syncConn) connect(ctx context.Context, dialer valuerpc.Dialer, clientId
 		return ErrClientClosed
 	}
 
+	resumeToken, err := token()
+	if err != nil {
+		return err
+	}
 	conn, err := newConn(ctx, dialer, clientId, resumeToken, credential, sendingCap, respHandler, errorHandler)
 	if err != nil {
 		return err
@@ -57,53 +71,37 @@ func (t *syncConn) connect(ctx context.Context, dialer valuerpc.Dialer, clientId
 	}
 
 	t.conn.Store(connHolder{conn})
-	t.active.Broadcast()
 
 	return nil
+}
+
+// ended is the error of a connect whose context ended before it could dial:
+// ErrClientClosed when the client closed (its Close cancels the context of a
+// connect), the context's error otherwise.
+func (t *syncConn) ended(err error) error {
+	if t.closed.Load() {
+		return ErrClientClosed
+	}
+	return err
 }
 
 func (t *syncConn) hasConn() bool {
 	return t.conn.Load().(connHolder).value != nil
 }
 
-// peekConn returns the current connection or nil, never blocking. Use it for
-// best-effort sends that must not stall on an in-progress reconnect (getConn
-// blocks until a connection exists or the client is closed).
+// peekConn returns the current connection or nil, never blocking. Nothing waits
+// here for a connection: a request makes one when there is none (see
+// rpcClient.connection), and a stream or a system message goes on the
+// connection there is.
 func (t *syncConn) peekConn() *rpcConn {
 	return t.conn.Load().(connHolder).value
 }
 
-func (t *syncConn) getConn() *rpcConn {
-	// BUG-17 fix: sync.Cond.Wait requires its Locker to be held; the previous
-	// code called Wait() with no lock, which panics ("unlock of unlocked
-	// mutex"). Hold the lock and loop on the predicate.
-	if conn := t.conn.Load().(connHolder); conn.value != nil {
-		return conn.value
-	}
-	t.connecting.Lock()
-	defer t.connecting.Unlock()
-	for {
-		conn := t.conn.Load().(connHolder)
-		if conn.value != nil {
-			return conn.value
-		}
-		// Once the client is closed there will never be a connection again;
-		// return nil so a blocked sender (e.g. streamOut) unblocks instead of
-		// waiting on the cond forever (R7). Callers must nil-check.
-		if t.closed.Load() {
-			return nil
-		}
-		t.active.Wait()
-	}
-}
-
-// close permanently marks the connection provider shut down and wakes any
-// getConn waiter, which then returns nil. Idempotent.
+// close permanently marks the connection provider shut down: no connection is
+// made after it. A caller waiting for a dial ends with its context, which the
+// client's Close cancels. Idempotent.
 func (t *syncConn) close() {
-	t.connecting.Lock()
 	t.closed.Store(true)
-	t.active.Broadcast()
-	t.connecting.Unlock()
 }
 
 func (t *syncConn) reset() {

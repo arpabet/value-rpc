@@ -89,7 +89,9 @@ schema‑first, polyglot, ecosystem → gRPC.**
   requests fail fast with `ErrConnectionLost` (`CodeUnavailable`) instead of
   hanging until timeout; opt in to replaying idempotent unary calls on the new
   connection, and to automatic re-establishment with exponential **backoff** (and
-  jitter).
+  jitter). A call never waits past its context for a connection: it waits for a
+  dial under way, a reconnect's included, no longer than its context allows, and
+  dials itself when that dial fails; a cancel never waits for one.
 - **Authenticated session resumption**: the client commits to a per-session
   reverse hash chain at handshake and reveals one fresh one-time link per
   reconnect (S/KEY style); the server resumes only if the link hashes forward to

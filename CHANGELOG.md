@@ -9,6 +9,37 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- **A call could wait for a connection past its context, until the client was
+  closed.** A call checked that the client had a connection and then took it,
+  waiting for one when there was none. If the connection was lost between the
+  two, to a server that had closed, and the reconnect failed, the call waited
+  for a connection that nobody was making: only a later call makes one, and
+  only a successful dial woke the waiters. Its context did not end the wait, so
+  the call returned only when the client was closed, with `ErrClientClosed`
+  ("vrpc Unavailable: client closed"). Found by Gridolith's nightly run, where a
+  pool's write waited so on a server that had just been forced out, and its
+  other servers were never tried. A put stream that lost its connection could
+  wait so for the connection to send its end on. And a call that came while a
+  dial was under way waited for the dial, the client's dial timeout (30 s by
+  default), whatever its context; a cancel, which a caller sends on its own
+  goroutine when its context ends, could dial or wait for a connection, and
+  held the call past its context.
+
+  Now one caller at a time dials, and the others wait for that dial no longer
+  than their contexts allow. A call that finds no connection makes one, and
+  when the dial under way fails, the call that waited for it dials itself, as
+  `ReconnectPolicy` says ("re-established lazily on the next request"), and
+  fails with its own dial's error. A cancel goes on the connection there is,
+  without waiting for room in its queue, or nowhere. A stream lives on the
+  connection it was opened on and ends with `ErrConnectionLost` when that is
+  gone. And a resumption link is taken by a dial only: callers that each took
+  one while a reconnect dialed used up the chain, and past the server's
+  resync window (1024) lost the session. Tests:
+  `TestCallWaitsForADialNoLongerThanItsContext`,
+  `TestCallAfterAFailedReconnectDialsItself`,
+  `TestCanceledCallDoesNotWaitForAReconnect`,
+  `TestPutStreamEndsWhenItsConnectionIsGone`,
+  `TestWaitingForADialUsesNoResumptionLink`.
 - **A frame of the JSON wire codec was not always JSON.** The codec writes an
   envelope with `value.Jsonify`, which quoted text as a Go string literal and
   wrote a map key with no escape at all. A control character in an argument

@@ -952,7 +952,7 @@ func TestReconnectBackoff(t *testing.T) {
 	defer srvB.Close()
 
 	// The backoff loop must reconnect by itself; assert IsActive WITHOUT making a
-	// call (a call would drive ensureConnection and mask the backoff).
+	// call (a call makes a connection when there is none and would mask the backoff).
 	deadline := time.After(3 * time.Second)
 	for !cli.IsActive() {
 		select {
